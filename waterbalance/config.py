@@ -119,7 +119,12 @@ class RunConfig:
     p: float | None = None
     cn_by_hsg: dict = field(default_factory=lambda: dict(CN_CROPLAND))
     drainage_tau: float = 0.5                 # share of the water above field capacity drained per day
-    irrigation: str = "none"                  # 'none' (rainfed) or 'auto' (refill to FC when f < 1 - p)
+    irrigation: str = "none"                  # 'none' (rainfed), 'service_area' (irrigated inside the
+                                              # irrigated_path polygons, rainfed outside) or 'auto'
+                                              # (everywhere); irrigated = refill to FC when f < 1 - p
+    irrigated_path: str | list | None = None  # NIA service-area polygons: a vector file, a folder of
+                                              # them (.gpkg/.shp/.geojson, recursive) or a list
+    irrigated_layer: str | None = None        # layer in each file (default: the first)
     severe_f: float = 0.25                    # f below this = severe deficit
 
     # ---- storage
@@ -138,6 +143,10 @@ class RunConfig:
             raise ValueError("precip_source must be 'gpm' or 'chirps'")
         if self.precip_fallback not in ("era5", "none"):
             raise ValueError("precip_fallback must be 'era5' or 'none'")
+        if self.irrigation not in ("none", "auto", "service_area"):
+            raise ValueError("irrigation must be 'none', 'auto' or 'service_area'")
+        if self.irrigation == "service_area" and not self.irrigated_path:
+            raise ValueError("irrigation='service_area' needs irrigated_path (service-area polygons)")
 
     def crop_params(self):
         if self.crop not in CROPS:
@@ -158,10 +167,13 @@ class RunConfig:
     def model_hash(self):
         """Hash of everything that changes the soil-water state (for state-file keys)."""
         from .harmonize import HARMONIZE_VERSION
+        from .irrigated import fingerprint
         parts = dict(v=HARMONIZE_VERSION, crop=self.crop_params(), cn=self.cn_by_hsg, tau=self.drainage_tau,
                      irr=self.irrigation, crs=self.crs, res=self.resolution_m,
                      tile=self.tile_px, cmin=self.crop_fraction_min, pf=self.precip_fallback,
                      ps=self.precip_source,
+                     irr_areas=(fingerprint(self.irrigated_path, self.irrigated_layer)
+                                if self.irrigation == "service_area" else None),
                      ds=DATASETS)
         return hashlib.md5(json.dumps(parts, sort_keys=True).encode()).hexdigest()[:10]
 

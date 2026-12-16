@@ -21,7 +21,8 @@ FLAGS = {
     "--tile-workers": ("tile_workers", int), "--ee-project": ("ee_project", str),
     "--cadence": ("cadence", str), "--period-anchor": ("period_anchor", str),
     "--spinup-days": ("spinup_days", int), "--crop": ("crop", str),
-    "--irrigation": ("irrigation", str), "--work-dir": ("work_dir", str),
+    "--irrigation": ("irrigation", str), "--irrigated-path": ("irrigated_path", str),
+    "--work-dir": ("work_dir", str),
     "--output-dir": ("output_dir", str), "--precip-fallback": ("precip_fallback", str),
     "--precip-source": ("precip_source", str),
 }

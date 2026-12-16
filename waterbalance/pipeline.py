@@ -18,8 +18,9 @@ Outputs per period, under <output root>/<AOI>/<period>/ (output_dir, or drive_ro
   wa_<AOI>_<period>_status.tif    int16  status class (-1 no data, 1 severe, 2 moderate,
                                          3 adequate, 4 surplus)
   wa_<AOI>_<period>_balance.tif   float32 bands: f_end, f_min, stress_days, P, I, R, ET, D, dS,
-                                         S_end, TAW, crop_frac, residual (mm unless noted)
-  wa_<AOI>_<period>_summary.csv   hectares per status class
+                                         S_end, TAW, crop_frac, residual (mm unless noted),
+                                         irrigated (1 inside an irrigation service area)
+  wa_<AOI>_<period>_summary.csv   hectares per status class, cropland split irrigated / rainfed
   wa_<AOI>_<period>_stats.csv     crop-area-weighted means of every balance term
   wa_<AOI>_<period>_run.json      settings, tiles, failures, provisional-precipitation days
 """
@@ -43,9 +44,10 @@ from . import periods as per
 from . import store
 from .config import DATASETS, RunConfig
 from .grid import Grid, geometry_mask, lonlat_to_crs, res_in_crs
+from .irrigated import ServiceAreas
 
 BALANCE_BANDS = ["f_end", "f_min", "stress_days", "P", "I", "R", "ET", "D", "dS", "S_end",
-                 "TAW", "crop_frac", "residual"]
+                 "TAW", "crop_frac", "residual", "irrigated"]
 
 
 def _is_provisional(ds):
@@ -66,9 +68,12 @@ AREA_LEVELS = ("bbox", "national", "regional", "provincial", "municipal")
 
 
 class Runner:
-    def __init__(self, cfg: RunConfig, fetcher=None, log=print, gcs_client=None, aoi=None):
-        """aoi: optional (geometry EPSG:4326, label) overriding cfg.bbox / cfg.aoi_path."""
+    def __init__(self, cfg: RunConfig, fetcher=None, log=print, gcs_client=None, aoi=None,
+                 service_areas=None):
+        """aoi: optional (geometry EPSG:4326, label) overriding cfg.bbox / cfg.aoi_path.
+        service_areas: optional ServiceAreas already loaded (shared between area runs)."""
         self.cfg = cfg
+        self._service_areas = service_areas
         self.log = log
         self._fetcher = fetcher
         self.gcs_client = gcs_client
@@ -86,6 +91,20 @@ class Runner:
         if self._fetcher is None:
             self._fetcher = gee.EEFetcher(self.cfg, log=self.log)
         return self._fetcher
+
+    def service_areas(self):
+        """Irrigation service-area polygons (irrigated_path) in the grid CRS, or None."""
+        if self._service_areas is None and self.cfg.irrigated_path:
+            self._service_areas = ServiceAreas(self.cfg.irrigated_path, self.cfg.crs,
+                                               self.cfg.irrigated_layer)
+            self.log(f"irrigation service areas: {len(self._service_areas)} polygon(s) from "
+                     f"{len(self._service_areas.files)} file(s)")
+        return self._service_areas
+
+    def irrigated_mask(self, tgrid):
+        """(h, w) bool: cells inside an irrigation service area (all False without irrigated_path)."""
+        sa = self.service_areas()
+        return sa.mask(tgrid) if sa is not None else np.zeros((tgrid.height, tgrid.width), bool)
 
     def aoi(self):
         """(geometry in EPSG:4326, label)."""
@@ -248,20 +267,22 @@ class Runner:
             s0 = fc
         i0 = (period.start - start).days
         i1 = i0 + (period.end - period.start).days
+        irrigated = self.irrigated_mask(tgrid)
         s_end, res = bal.run_bucket(ds["P"].values, ds["ET0"].values, fc, wp, sat,
                                     ds["CN"].values, s0, crop["kc"], crop["p"],
                                     self.cfg.drainage_tau, self.cfg.irrigation,
-                                    periods=[(period.label, i0, i1)])
+                                    periods=[(period.label, i0, i1)], irrigated=irrigated)
         store.save_state(self._state_path(tgrid, period.end), s_end)
         r = res[period.label]
         valid = (ds["crop_mask"].values == 1) & geometry_mask(tgrid, geom_crs)
         r["TAW"] = ds["TAW"].values
         r["crop_frac"] = ds["crop_frac"].values
+        r["irrigated"] = irrigated.astype(np.float32)
         status = bal.classify(r["f_end"], crop["p"], self.cfg.severe_f, valid)
         bands = {b: np.where(valid, r[b], np.nan).astype(np.float32) for b in BALANCE_BANDS}
         fb = ds["p_fallback"].values[i0:i1]
         pv = ds["p_provisional"].values[i0:i1] if "p_provisional" in ds else np.zeros(0)
-        return {"status": status, "bands": bands, "valid": valid,
+        return {"status": status, "bands": bands, "valid": valid, "irrigated": irrigated & valid,
                 "p_fallback_days": int(fb.sum()), "p_provisional_days": int(pv.sum()),
                 "spinup": start < period.start}
 
@@ -299,6 +320,7 @@ class Runner:
         grid, geom_crs, tiles = self.tiles()
         _, label = self.aoi()
         crop = self.cfg.crop_params()
+        self.service_areas()                                 # load once, before the tile threads
         self.log(f"{label}: grid {grid.width} x {grid.height} px ({grid.crs}, "
                  f"{self.cfg.resolution_m:g} m), {len(tiles)} tile(s)")
         summaries = []
@@ -309,7 +331,10 @@ class Runner:
             stem = os.path.join(out_dir, f"wa_{label}_{p.label}")
             tags = {"period_start": p.start.date(), "period_end_exclusive": p.end.date(),
                     "crop": self.cfg.crop, "kc": crop["kc"], "zr_m": crop["zr"], "p": crop["p"],
-                    "irrigation": self.cfg.irrigation, "f": "(S - WP) / (FC - WP)",
+                    "irrigation": self.cfg.irrigation,
+                    "irrigated_files": json.dumps(self.service_areas().files
+                                                  if self.service_areas() else []),
+                    "f": "(S - WP) / (FC - WP)",
                     "status": json.dumps(bal.STATUS)}
             w_status = store.RasterWriter(stem + "_status.tif", grid, ["status"], "int16", -1, tags)
             w_bal = store.RasterWriter(stem + "_balance.tif", grid, BALANCE_BANDS, "float32",
@@ -317,6 +342,7 @@ class Runner:
             area_ha = {s: 0.0 for s in bal.STATUS if s != -1}
             pix = {s: 0 for s in bal.STATUS if s != -1}
             crop_ha = {s: 0.0 for s in bal.STATUS if s != -1}
+            irr_ha = {s: 0.0 for s in bal.STATUS if s != -1}
             sums, wsum, fb_days, pv_days, n_spin = {b: 0.0 for b in BALANCE_BANDS}, 0.0, 0, 0, 0
             tile_grids = dict(tiles)
 
@@ -335,6 +361,7 @@ class Runner:
                     pix[s] += int(m.sum())
                     area_ha[s] += float(ha[m].sum())
                     crop_ha[s] += float((ha * np.nan_to_num(cf))[m].sum())
+                    irr_ha[s] += float((ha * np.nan_to_num(cf))[m & r["irrigated"]].sum())
                 wts = np.where(r["valid"], ha * np.nan_to_num(cf), 0.0)
                 for b in BALANCE_BANDS:
                     sums[b] += float(np.nansum(np.nan_to_num(r["bands"][b]) * wts))
@@ -347,7 +374,10 @@ class Runner:
 
             summary = pd.DataFrame([{"status": s, "class": bal.STATUS[s], "pixels": pix[s],
                                      "hectares": round(area_ha[s], 2),
-                                     "cropland_hectares": round(crop_ha[s], 2)} for s in pix])
+                                     "cropland_hectares": round(crop_ha[s], 2),
+                                     "irrigated_cropland_hectares": round(irr_ha[s], 2),
+                                     "rainfed_cropland_hectares": round(crop_ha[s] - irr_ha[s], 2)}
+                                    for s in pix])
             tot = summary["hectares"].sum()
             summary["share_pct"] = (100 * summary["hectares"] / tot).round(2) if tot else 0.0
             summary.to_csv(stem + "_summary.csv", index=False)
@@ -361,6 +391,8 @@ class Runner:
                     "tiles_with_cropland": sum(r is not None for r, _ in results.values()),
                     "tiles_spun_up": n_spin, "failed_tiles": failed,
                     "precip_source": self.cfg.precip_source,
+                    "irrigation": self.cfg.irrigation,
+                    "irrigated_files": self.service_areas().files if self.service_areas() else [],
                     "precip_from_era5_days": fb_days,
                     "precip_provisional_days": pv_days,
                     "provisional": bool(fb_days or pv_days or failed),
@@ -444,7 +476,7 @@ class Runner:
         import dataclasses
         cfg = dataclasses.replace(self.cfg, bbox=None, aoi_label=name)
         return Runner(cfg, fetcher=self._fetcher, log=self.log, gcs_client=self.gcs_client,
-                      aoi=(geom, name))
+                      aoi=(geom, name), service_areas=self.service_areas())
 
     def run_areas(self, level, names=None, periods=None, as_of=None, only=None):
         """One run per area (each with its own maps), then one mosaic per period when there
@@ -493,8 +525,10 @@ class Runner:
             store.mosaic_rasters([s + "_status.tif" for s in have], stem + "_status.tif")
             store.mosaic_rasters([s + "_balance.tif" for s in have], stem + "_balance.tif")
             summ = pd.concat([pd.read_csv(s + "_summary.csv") for s in have])
-            summ = summ.groupby(["status", "class"], as_index=False)[
-                ["pixels", "hectares", "cropland_hectares"]].sum()
+            cols = [c for c in ("pixels", "hectares", "cropland_hectares",
+                                "irrigated_cropland_hectares", "rainfed_cropland_hectares")
+                    if c in summ.columns]
+            summ = summ.groupby(["status", "class"], as_index=False)[cols].sum()
             tot = summ["hectares"].sum()
             summ["share_pct"] = (100 * summ["hectares"] / tot).round(2) if tot else 0.0
             summ.to_csv(stem + "_summary.csv", index=False)
@@ -530,11 +564,14 @@ class Runner:
         crop = self.cfg.crop_params()
         i0 = (p.start - start).days
         i1 = i0 + (p.end - p.start).days
+        irrigated = self.irrigated_mask(grid)
         _, res = bal.run_bucket(ds["P"].values, ds["ET0"].values, ds["FC"].values,
                                 ds["WP"].values, ds["SAT"].values, ds["CN"].values,
                                 ds["FC"].values, crop["kc"], crop["p"], self.cfg.drainage_tau,
-                                self.cfg.irrigation, periods=[(p.label, i0, i1)], trace=True)
+                                self.cfg.irrigation, periods=[(p.label, i0, i1)], trace=True,
+                                irrigated=irrigated)
         valid = ds["crop_mask"].values == 1
+        ds["irrigated"] = (("y", "x"), irrigated.astype(np.uint8))
         for k, v in res["_daily"].items():
             ds[k] = (("time", "y", "x"), np.where(valid, v, np.nan))
         r = res[p.label]
