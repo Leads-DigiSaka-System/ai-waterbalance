@@ -15,7 +15,7 @@ the harmonized grid (Grid.affine_dict), with
   * reduceResolution(mean) for the WorldCover cropland share of each 1 ha cell
 Masked pixels come back as NODATA and are turned into NaN here.
 
-The Fetcher interface (static / daily) is what harmonize.py consumes; tests use a fake one.
+The Fetcher interface (static / daily / evidence) is what harmonize.py consumes; tests use a fake one.
 """
 from __future__ import annotations
 
@@ -189,6 +189,76 @@ class EEFetcher:
         arr = self._pixels(img, grid)
         stack = structured_to_stack(arr, names)
         return {n: stack[i] for i, n in enumerate(names)}
+
+    # ---------------------------------------------------------- irrigation evidence
+    def evidence(self, grid, start, end_excl):
+        """Satellite evidence of irrigation over [start, end_excl), each 10 m layer averaged onto
+        the 1 ha grid (reduceResolution mean). -> dict name -> (h, w) float32, NaN = no clear
+        observation:
+          s2_n        clear Sentinel-2 observations (Cloud Score+ cs_cdf >= s2_cloud_min)
+          ndvi_max    highest NDVI of the clear observations
+          lswi_max    highest LSWI = (NIR - SWIR1) / (NIR + SWIR1)
+          s2_flood    share of the cell flooded at least once: LSWI + 0.05 >= EVI (Xiao et al. 2005)
+          s1_n        Sentinel-1 IW VV acquisitions
+          s1_flood    share of the cell with VV < s1_water_db at least once (open water)"""
+        ee = self.ee
+        c = self.cfg
+        s2, s1 = DATASETS["s2"], DATASETS["s1"]
+        a, b = pd.Timestamp(start).strftime("%Y-%m-%d"), pd.Timestamp(end_excl).strftime("%Y-%m-%d")
+        x0, y0, x1, y1 = grid.bounds
+        region = ee.Geometry.Rectangle([x0, y0, x1, y1], ee.Projection(grid.crs), False)
+        names = ["s2_n", "ndvi_max", "lswi_max", "s2_flood", "s1_n", "s1_flood"]
+
+        b2 = s2["bands"]
+        col2 = (ee.ImageCollection(s2["id"]).filterBounds(region).filterDate(a, b)
+                .linkCollection(ee.ImageCollection(s2["cloud_score"]), [s2["cloud_band"]]))
+        col1 = (ee.ImageCollection(s1["id"]).filterBounds(region).filterDate(a, b)
+                .filter(ee.Filter.eq("instrumentMode", s1["mode"]))
+                .filter(ee.Filter.listContains("transmitterReceiverPolarisation", s1["band"]))
+                .select(s1["band"]))
+        n2, n1 = ee.List([col2.size(), col1.size()]).getInfo()
+
+        def to_grid(img, proj):
+            return (img.setDefaultProjection(proj)
+                    .reduceResolution(reducer=ee.Reducer.mean(), maxPixels=1024))
+
+        img = None
+        if n2:
+            proj2 = col2.first().select(b2["red"]).projection()
+
+            def s2_prep(im):
+                clear = im.select(s2["cloud_band"]).gte(c.s2_cloud_min)
+                r = im.select([b2["blue"], b2["red"], b2["nir"], b2["swir1"]],
+                              ["blue", "red", "nir", "swir1"]).divide(s2["scale"])
+                ndvi = r.normalizedDifference(["nir", "red"]).rename("ndvi")
+                lswi = r.normalizedDifference(["nir", "swir1"]).rename("lswi")
+                evi = r.expression("2.5 * (n - r) / (n + 6 * r - 7.5 * b + 1)",
+                                   {"n": r.select("nir"), "r": r.select("red"),
+                                    "b": r.select("blue")}).rename("evi")
+                flood = lswi.add(0.05).gte(evi).rename("flood")
+                return ndvi.addBands(lswi).addBands(flood).updateMask(clear)
+
+            c2 = col2.map(s2_prep)
+            img = to_grid(c2.select("ndvi").count().rename("s2_n"), proj2) \
+                .addBands(to_grid(c2.select("ndvi").max().rename("ndvi_max"), proj2)) \
+                .addBands(to_grid(c2.select("lswi").max().rename("lswi_max"), proj2)) \
+                .addBands(to_grid(c2.select("flood").max().rename("s2_flood"), proj2))
+        if n1:
+            proj1 = col1.first().projection()
+            water = col1.map(lambda im: im.lt(c.s1_water_db).rename("w"))
+            s1img = to_grid(col1.count().rename("s1_n"), proj1) \
+                .addBands(to_grid(water.max().rename("s1_flood"), proj1))
+            img = s1img if img is None else img.addBands(s1img)
+        out = {n: np.full((grid.height, grid.width), np.nan, np.float32) for n in names}
+        if img is None:
+            return out
+        img = img.toFloat().unmask(NODATA, False)
+        arr = self._pixels(img, grid)
+        fields = list(arr.dtype.names)
+        stack = structured_to_stack(arr, fields)
+        for i, n in enumerate(fields):
+            out[n] = stack[i]
+        return out
 
     # ---------------------------------------------------------- daily stacks
     def daily(self, source, start, end_excl, grid):

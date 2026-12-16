@@ -43,6 +43,21 @@ DATASETS = {
             "tp": "total_precipitation_sum",                # m day-1 (fallback for missing P days)
         },
     },
+    # Satellite evidence that irrigation water actually arrived (irrigation='observed').
+    # Sentinel-2 L2A (surface reflectance x 10000) cloud-masked with Cloud Score+ (cs_cdf);
+    # Sentinel-1 GRD IW VV backscatter in dB (low = open water: flooded paddy).
+    "s2": {
+        "id": "COPERNICUS/S2_SR_HARMONIZED",
+        "cloud_score": "GOOGLE/CLOUD_SCORE_PLUS/V1/S2_HARMONIZED",
+        "cloud_band": "cs_cdf",
+        "bands": {"blue": "B2", "red": "B4", "nir": "B8", "swir1": "B11"},
+        "scale": 10000.0,
+    },
+    "s1": {
+        "id": "COPERNICUS/S1_GRD",
+        "band": "VV",
+        "mode": "IW",
+    },
     # ESA WorldCover 10 m (v200 = 2021). Class 40 = cropland.
     "worldcover": {
         "id": "ESA/WorldCover/v200",
@@ -120,11 +135,22 @@ class RunConfig:
     cn_by_hsg: dict = field(default_factory=lambda: dict(CN_CROPLAND))
     drainage_tau: float = 0.5                 # share of the water above field capacity drained per day
     irrigation: str = "none"                  # 'none' (rainfed), 'service_area' (irrigated inside the
-                                              # irrigated_path polygons, rainfed outside) or 'auto'
+                                              # irrigated_path polygons, rainfed outside), 'observed'
+                                              # (inside the polygons, only where satellites show the
+                                              # field wet or green in the period) or 'auto'
                                               # (everywhere); irrigated = refill to FC when f < 1 - p
     irrigated_path: str | list | None = None  # NIA service-area polygons: a vector file, a folder of
                                               # them (.gpkg/.shp/.geojson, recursive) or a list
     irrigated_layer: str | None = None        # layer in each file (default: the first)
+    # ---- satellite evidence (irrigation='observed'), per period over the last evidence_days
+    evidence_days: int = 30                   # look-back window ending at the period end
+    s2_cloud_min: float = 0.6                 # Cloud Score+ cs_cdf >= this = clear
+    s1_water_db: float = -18.0                # Sentinel-1 VV below this = open water (flooded)
+    flood_frac_min: float = 0.3               # share of the 1 ha cell flooded at least once -> wet
+    green_ndvi_min: float = 0.5               # max NDVI >= this ...
+    green_lswi_min: float = 0.2               # ... and max LSWI >= this -> green and moist
+    evidence_unknown: str = "irrigated"       # cells with no clear observation: 'irrigated' (trust
+                                              # the service area) or 'rainfed'
     severe_f: float = 0.25                    # f below this = severe deficit
 
     # ---- storage
@@ -143,8 +169,10 @@ class RunConfig:
             raise ValueError("precip_source must be 'gpm' or 'chirps'")
         if self.precip_fallback not in ("era5", "none"):
             raise ValueError("precip_fallback must be 'era5' or 'none'")
-        if self.irrigation not in ("none", "auto", "service_area"):
-            raise ValueError("irrigation must be 'none', 'auto' or 'service_area'")
+        if self.irrigation not in ("none", "auto", "service_area", "observed"):
+            raise ValueError("irrigation must be 'none', 'auto', 'service_area' or 'observed'")
+        if self.evidence_unknown not in ("irrigated", "rainfed"):
+            raise ValueError("evidence_unknown must be 'irrigated' or 'rainfed'")
         if self.irrigation == "service_area" and not self.irrigated_path:
             raise ValueError("irrigation='service_area' needs irrigated_path (service-area polygons)")
 
@@ -157,6 +185,12 @@ class RunConfig:
             if v is not None:
                 c[k] = float(v)
         return c
+
+    def evidence_params(self):
+        """Settings of the satellite irrigation check (part of the model when 'observed')."""
+        return {k: getattr(self, k) for k in ("evidence_days", "s2_cloud_min", "s1_water_db",
+                                              "flood_frac_min", "green_ndvi_min",
+                                              "green_lswi_min", "evidence_unknown")}
 
     def output_root(self):
         """Folder the outputs are written to (Drive for 'gdrive' / 'both')."""
@@ -173,7 +207,8 @@ class RunConfig:
                      tile=self.tile_px, cmin=self.crop_fraction_min, pf=self.precip_fallback,
                      ps=self.precip_source,
                      irr_areas=(fingerprint(self.irrigated_path, self.irrigated_layer)
-                                if self.irrigation == "service_area" else None),
+                                if self.irrigation in ("service_area", "observed") else None),
+                     evidence=(self.evidence_params() if self.irrigation == "observed" else None),
                      ds=DATASETS)
         return hashlib.md5(json.dumps(parts, sort_keys=True).encode()).hexdigest()[:10]
 

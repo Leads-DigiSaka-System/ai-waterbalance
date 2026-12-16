@@ -21,10 +21,31 @@ GPM_UNTIL = pd.Timestamp("2026-11-09")         # last GPM day (about a day of la
 ERA5_UNTIL = pd.Timestamp("2026-12-31")
 
 
+FLOODED_NORTH_OF = 15.615                       # evidence: flooded north of this latitude
+
+
 class FakeFetcher:
-    def __init__(self, no_crop=False):
+    def __init__(self, no_crop=False, cloudy=False):
         self.no_crop = no_crop
-        self.static_calls, self.daily_calls = [], []
+        self.cloudy = cloudy                      # evidence: no clear Sentinel-2 view, no flooding
+        self.static_calls, self.daily_calls, self.evidence_calls = [], [], []
+
+    def evidence(self, grid, start, end_excl):
+        """Satellite evidence: flooded north of FLOODED_NORTH_OF, bare and dry south of it."""
+        self.evidence_calls.append((grid.key(), pd.Timestamp(start), pd.Timestamp(end_excl)))
+        shape = (grid.height, grid.width)
+        north = np.repeat((grid.ys > FLOODED_NORTH_OF)[:, None], grid.width, axis=1)
+        if self.cloudy:
+            nan = np.full(shape, np.nan, np.float32)
+            return {"s2_n": np.zeros(shape, np.float32), "ndvi_max": nan, "lswi_max": nan,
+                    "s2_flood": nan, "s1_n": np.full(shape, 2.0, np.float32),
+                    "s1_flood": np.zeros(shape, np.float32)}
+        return {"s2_n": np.full(shape, 3.0, np.float32),
+                "ndvi_max": np.where(north, 0.35, 0.2).astype(np.float32),
+                "lswi_max": np.where(north, 0.4, -0.1).astype(np.float32),
+                "s2_flood": np.where(north, 0.9, 0.0).astype(np.float32),
+                "s1_n": np.full(shape, 2.0, np.float32),
+                "s1_flood": np.where(north, 0.7, 0.0).astype(np.float32)}
 
     def static(self, grid):
         self.static_calls.append(grid.key())

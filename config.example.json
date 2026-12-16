@@ -8,7 +8,7 @@
   "tile_px": 128,
   "tile_workers": 2,
   "crop": "rice",
-  "irrigation": "service_area",
+  "irrigation": "observed",
   "irrigated_path": "/data/vector/nia_services",
   "cadence": "14d",
   "period_anchor": "2026-01-01",
