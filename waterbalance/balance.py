@@ -2,7 +2,8 @@
 
 Per pixel, per day (all mm):
 
-  1. irrigation (irrigation='auto'): if f < 1 - p at the start of the day, I = FC - S
+  1. irrigation (irrigation='auto', or 'service_area' / 'observed' inside the `irrigated` mask):
+                 if f < 1 - p at the start of the day, I = FC - S
   2. runoff      R = SCS curve number runoff of P (I is applied to the field, not run off)
   3. infiltrate  S += P - R + I;  water above saturation runs off as well (R += S - SAT)
   4. drainage    D = tau * (S - FC) when S > FC
@@ -56,17 +57,31 @@ def classify(f, p, severe_f=0.25, valid=None):
 
 
 def run_bucket(P, ET0, FC, WP, SAT, CN, S0, kc, p, tau=0.5, irrigation="none", periods=(),
-               trace=False):
+               trace=False, irrigated=None):
     """
     P, ET0     (t, h, w) mm/day
     FC, WP, SAT, CN, S0  (h, w)
     periods    [(label, i0, i1)]: day indices [i0, i1) to summarise
+    irrigation 'none' | 'auto' (every cell) | 'service_area' / 'observed' (cells where
+               `irrigated` is True)
+    irrigated  (h, w) bool, or (t, h, w) to change the irrigated cells day by day; needed for
+               'service_area' and 'observed'
     trace      also return the daily series (for small areas / plots): the result dict then has
                '_daily' = {'f', 'S', 'R', 'ET', 'D', 'I'} each (t, h, w) float32
     -> (S_end (h, w), {label: dict of (h, w) arrays})
     """
-    if irrigation not in ("none", "auto"):
-        raise ValueError("irrigation must be 'none' or 'auto'")
+    if irrigation not in ("none", "auto", "service_area", "observed"):
+        raise ValueError("irrigation must be 'none', 'auto', 'service_area' or 'observed'")
+    if irrigation in ("service_area", "observed"):
+        if irrigated is None:
+            raise ValueError(f"irrigation='{irrigation}' needs the irrigated mask")
+        irr_cells = np.asarray(irrigated, dtype=bool)
+        if irr_cells.ndim == 3 and irr_cells.shape[0] != P.shape[0]:
+            raise ValueError("a daily irrigated mask needs one layer per day")
+    elif irrigation == "auto":
+        irr_cells = np.ones(FC.shape, dtype=bool)
+    else:
+        irr_cells = None
     fc = FC.astype(np.float64)
     wp = WP.astype(np.float64)
     sat = np.maximum(SAT.astype(np.float64), fc)
@@ -96,8 +111,9 @@ def run_bucket(P, ET0, FC, WP, SAT, CN, S0, kc, p, tau=0.5, irrigation="none", p
         e0 = np.nan_to_num(ET0[t].astype(np.float64), nan=0.0)
 
         irr = np.zeros_like(s)
-        if irrigation == "auto":
-            need = availability(s, fc, wp) < stress_f
+        if irr_cells is not None:
+            cells = irr_cells[t] if irr_cells.ndim == 3 else irr_cells
+            need = cells & (availability(s, fc, wp) < stress_f)
             irr = np.where(need, np.maximum(fc - s, 0.0), 0.0)
 
         r = scs_runoff(pt, CN)

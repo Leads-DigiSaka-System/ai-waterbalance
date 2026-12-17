@@ -36,8 +36,14 @@ Stage 1 — harmonize (harmonize.py), per tile, cached under work_dir/
                                       provisional; days with no data yet use ERA5-Land P
                                       (precip_source='chirps': CHIRPS daily 0.05°, mm/day)
 
+NIA service areas (irrigated.py): RIS / NIS polygons ── cell centre inside ──> service_area (0/1)
+Irrigation check (irrigation='observed'), per period, last 30 days:
+  Sentinel-1 VV < −18 dB (open water) / Sentinel-2 LSWI + 0.05 ≥ EVI ──> flooded
+  Sentinel-2 max NDVI ≥ 0.5 and max LSWI ≥ 0.2 (Cloud Score+ masked) ──> green and moist
+  service area AND (flooded OR green and moist) ──> irrigated this period
+
 Stage 2 — water balance (balance.py), per pixel per day
-  irrigation (optional) -> SCS-CN runoff -> infiltration (excess over saturation runs off)
+  irrigation (inside the service areas, or everywhere, or none) -> SCS-CN runoff -> infiltration (excess over saturation runs off)
   -> drainage above FC -> ETc = Ks·Kc·ET0 -> S, f
   per period: ΣP, ΣI, ΣR, ΣET, ΣD, ΔS, f at the end, min f, days in stress
 ```
@@ -71,6 +77,59 @@ capacity. Run periods in date order, or backfill with several labels in one call
 - Set `crs` to a UTM code (Luzon/Visayas/Mindanao: `EPSG:32651`; Palawan west of 120° E:
   `EPSG:32650`) for pixels of exactly 1 ha.
 
+## Irrigated areas (NIA service areas)
+
+Cropland inside a National Irrigation Administration service area gets canal water, so treating it as
+rainfed makes it look drier than it is. Point `irrigated_path` at the service-area polygons, for
+example the folder of regional GeoPackages:
+
+```
+nia_services/
+├── nia_ris_service_area_region_UPRIIS/nia_ris_service_area_region_UPRIIS.gpkg
+├── nia_ris_service_area_region_MARIIS/nia_ris_service_area_region_MARIIS.gpkg
+└── ...                                 (layer ris_service_area, MultiPolygon, EPSG:4326)
+```
+
+Every `.gpkg`, `.shp`, `.geojson` and `.fgb` file under the folder is read, reprojected to the grid CRS
+and burned in per tile: a 1 ha cell is irrigated when its centre lies inside a service area.
+
+| `irrigation` | Inside a service area | Outside |
+|---|---|---|
+| `observed` | irrigated in a period only if the satellites show the field wet or green (below) | rainfed |
+| `service_area` | irrigated: refilled to field capacity whenever f < 1 − p | rainfed |
+| `none` | rainfed (the polygons are only reported) | rainfed |
+| `auto` | irrigated | irrigated |
+
+Irrigated means: refilled to field capacity whenever f < 1 − p.
+
+### How a cell is judged irrigated (`observed`)
+
+A service area is where a system *can* deliver water. Whether it did depends on the season, the
+canal schedule and where the cell sits along the canal. NIA's firmed-up (actually irrigated) area is
+well below the service area, especially in the dry season. So for each period, `observed` checks the
+last `evidence_days` (30) up to the period end with Earth Engine, with every 10 m layer averaged
+onto the 1 ha cell:
+
+| Code (`irr_evidence`) | Evidence | Irrigated? |
+|---|---|---|
+| 1 flooded | Sentinel-1 VV < `s1_water_db` (−18 dB, open water), or Sentinel-2 LSWI + 0.05 ≥ EVI (flooded paddy, Xiao et al. 2005), on ≥ `flood_frac_min` (30 %) of the cell at least once | yes |
+| 2 green and moist | Sentinel-2 max NDVI ≥ 0.5 and max LSWI ≥ 0.2 (a canopy that is still taking up water) | yes |
+| 0 dry / no evidence | clear Sentinel-2 views, but neither: fallow, bare, or a crop drying out | no: rainfed |
+| 3 no observation | no clear Sentinel-2 view (Cloud Score+ `cs_cdf` < 0.6) and no flooding seen by Sentinel-1 | `evidence_unknown`: `irrigated` (trust the service area, default) or `rainfed` |
+| −1 not checked | outside the service areas | no |
+
+The logic: during a rainfall deficit, a rainfed field dries out. If a service-area field stays
+flooded, or stays green with a moist canopy, the water came from the canal. Without `irrigated_path`,
+`observed` checks every cropland cell, which also catches pump irrigation outside NIA systems.
+
+Spin-up days (before the first period) use the service areas as they are. From then on, each
+period's soil state carries over, so every period uses its own evidence. The evidence is cached under
+`work_dir/evidence/` once its window is 5 days old.
+
+With `service_area` or `observed`, the polygons and thresholds are part of the model. Replacing the
+files (a different name or size), or changing a threshold, starts a new soil state, so the tiles are
+spun up again.
+
 ## Outputs
 
 `output_dir/<AOI>/<period>/`
@@ -78,10 +137,10 @@ capacity. Run periods in date order, or backfill with several labels in one call
 | File | Content |
 |---|---|
 | `wa_<AOI>_<period>_status.tif` | int16 status class (table above) |
-| `wa_<AOI>_<period>_balance.tif` | float32 bands: `f_end`, `f_min`, `stress_days`, `P`, `I`, `R`, `ET`, `D`, `dS`, `S_end`, `TAW`, `crop_frac`, `residual` (mm unless noted) |
-| `wa_<AOI>_<period>_summary.csv` | pixels, hectares, cropland hectares and share per class |
+| `wa_<AOI>_<period>_balance.tif` | float32 bands: `f_end`, `f_min`, `stress_days`, `P`, `I`, `R`, `ET`, `D`, `dS`, `S_end`, `TAW`, `crop_frac`, `residual` (mm unless noted), `service_area` (1 inside an NIA service area), `irrigated` (1 = got water this period), `irr_evidence` (code above) |
+| `wa_<AOI>_<period>_summary.csv` | pixels, hectares, cropland hectares (also those in service areas, irrigated and rainfed) and share per class |
 | `wa_<AOI>_<period>_stats.csv` | cropland-area-weighted mean of every band |
-| `wa_<AOI>_<period>_run.json` | settings, tiles, failures, `precip_from_era5_days`, `provisional` |
+| `wa_<AOI>_<period>_run.json` | settings, tiles, failures, `precip_from_era5_days`, `provisional`, cropland hectares per evidence code (`observed`) |
 
 `residual` = P + I − R − ET − D − ΔS, which is zero by construction. It is kept as a check.
 
@@ -149,7 +208,10 @@ r.run(["20261022"])
 | `max_request_mb`, `max_bands_per_request` | 32, 256 | computePixels request budget |
 | `crop` | `generic` | `generic`, `rice`, `maize` (Kc, Zr, p in `config.CROPS`); `kc`, `zr`, `p` override |
 | `crop_fraction_min` | 0.5 | Cropland share for a 1 ha cell to count as cropland |
-| `irrigation` | `none` | `auto`: refill to FC whenever f < 1 − p (an irrigation-requirement scenario) |
+| `irrigation` | `none` | `observed`: service-area cells irrigated only when satellites show them wet or green; `service_area`: every service-area cell irrigated; `auto`: irrigated everywhere (a scenario). Irrigated = refill to FC whenever f < 1 − p |
+| `irrigated_path`, `irrigated_layer` | — | NIA irrigation service areas: a vector file, a folder of them (searched recursively) or a list; layer name (default: first) |
+| `evidence_days`, `evidence_unknown` | 30, `irrigated` | `observed`: satellite look-back window; what cloud-hidden cells count as |
+| `s1_water_db`, `flood_frac_min`, `green_ndvi_min`, `green_lswi_min`, `s2_cloud_min` | −18, 0.3, 0.5, 0.2, 0.6 | `observed` thresholds |
 | `cn_by_hsg` | 67/78/85/89 | Curve numbers for groups A–D (calibrate for bunded paddies) |
 | `drainage_tau` | 0.5 | Share of the water above FC drained per day |
 | `spinup_days` | 365 | Spin-up when no saved state exists |
@@ -175,6 +237,9 @@ native units. They cover:
 - Saxton & Rawls loam values
 - the curve-number runoff formula
 - water-balance closure, drying to the wilting point, surplus after heavy rain and auto irrigation
+- NIA service areas: folder loading and reprojection, cell-centre masks, irrigation only inside them,
+  and the irrigated / rainfed split of the summary
+- the satellite check: evidence codes, wet / dry / cloud-hidden cells in a full run, the cache
 - request splitting and retries
 - grid alignment and pixel areas
 - periods
@@ -186,7 +251,11 @@ native units. They cover:
   ai-cropgrowth's growth stages) is the natural next step.
 - Flooded paddies need ponded-water storage, and percolation in place of the drainage term.
 - `irrigation='auto'` is a scenario (what full irrigation would add), not observed irrigation.
-  Irrigated-area masks, measured volumes and SMAP detection are planned.
+  `service_area` limits it to the NIA service areas, but still assumes water is delivered whenever
+  the crop needs it. `observed` adds a satellite check per period, but once a cell counts as
+  irrigated it still gets as much water as it needs. The thresholds (−18 dB, NDVI 0.5, LSWI 0.2)
+  are literature defaults: check them against NIA firmed-up areas or field reports. Measured
+  volumes and SMAP detection are planned.
 - GPM IMERG arrives within about a day, but recent days come from its Late run (Earth Engine
   property `status = 'provisional'`). They are counted in `precip_provisional_days`, and the period
   is flagged `provisional`. The Final run replaces them a few months later. Rerun those periods
