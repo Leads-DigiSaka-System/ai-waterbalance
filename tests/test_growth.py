@@ -85,7 +85,7 @@ def test_stage_resampled_to_1ha(stage_root):
 def test_kc_map():
     st = np.array([[-1, 0, 1, 2], [3, 4, 5, 3]])
     kc = gr.kc_map(st, 1.1)
-    assert kc.tolist() == [[1.1, 1.1, 1.05, 1.10], [1.2, 0.9, 0.5, 1.2]]
+    assert kc.tolist() == [[1.1, 0.5, 0.5, 1.10], [1.2, 0.9, 0.5, 1.2]]
     assert gr.kc_map(st, 1.1, {3: 1.3})[1, 0] == 1.3
 
 
@@ -168,3 +168,31 @@ def test_mosaic_merges_by_stage(tmp_path, stage_root):
     parts = sum(pd.read_csv(s["outputs"]["by_stage"])["cropland_hectares"].sum()
                 for s in out["success"])
     assert by["cropland_hectares"].sum() == pytest.approx(parts, abs=0.1)
+
+
+def test_classify_splits_crop_stress_from_dry_soil():
+    f = np.array([0.1, 0.5, 0.9, 1.3, 0.1, 0.9, 1.3, 0.5])
+    active = np.array([True, True, True, True, False, False, False, True])
+    assert bal.classify(f, 0.2, active=active).tolist() == [1, 2, 3, 4, 5, 6, 4, 2]
+    st = np.array([-1, 0, 1, 2, 3, 4, 5])
+    assert gr.active_mask(st).tolist() == [True, False, False, True, True, True, False]
+
+
+def test_idle_fields_are_dry_soil_not_crop_stress(tmp_path, stage_root):
+    r = Runner(_cfg(tmp_path, crop="rice", growth_stage_dir=stage_root), fetcher=FakeFetcher(),
+               log=lambda *a: None)
+    s = r.run(["20260924"])[0]                           # dry since August
+    st = _read(s["outputs"]["balance"], "growth_stage")
+    status = _read(s["outputs"]["status"])
+    crop = status != -1
+    growing, harvested = crop & (st == 3), crop & (st == 5)
+    assert np.isin(status[growing], [1, 2]).all()        # reproductive rice: crop stress
+    assert (status[harvested] == 5).all()                # harvested field: dry soil
+    summ = pd.read_csv(s["outputs"]["summary"]).set_index("status")
+    assert summ.loc[5, "class"] == "dry soil (no active crop)" and summ.loc[5, "hectares"] > 0
+    by = pd.read_csv(s["outputs"]["by_stage"])
+    assert by.loc[(by["growth_stage"] == 5) & by["status"].isin([1, 2, 3]), "cropland_hectares"].sum() == 0
+    r2 = Runner(_cfg(tmp_path, crop="rice", growth_stage_dir=stage_root, active_stages=[2, 3, 4, 5],
+                     output_dir=str(tmp_path / "out2")), fetcher=FakeFetcher(), log=lambda *a: None)
+    s2 = r2.run(["20260924"])[0]
+    assert np.isin(_read(s2["outputs"]["status"])[harvested], [1, 2]).all()

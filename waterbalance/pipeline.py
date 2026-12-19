@@ -16,7 +16,8 @@ starting from field capacity.
 Outputs per period, under <output root>/<AOI>/<period>/ (output_dir, or drive_root for 'gdrive' /
 'both'; copied to gs://gcs_bucket/gcs_prefix/... for 'gcs' / 'both'):
   wa_<AOI>_<period>_status.tif    int16  status class (-1 no data, 1 severe, 2 moderate,
-                                         3 adequate, 4 surplus)
+                                         3 adequate, 4 surplus, 5 dry soil / 6 moist soil
+                                         where no crop is growing)
   wa_<AOI>_<period>_balance.tif   float32 bands: f_end, f_min, stress_days, P, I, R, ET, D, dS,
                                          S_end, TAW, crop_frac, residual (mm unless noted),
                                          service_area (1 inside an NIA service area), irrigated
@@ -372,7 +373,8 @@ class Runner:
         r["growth_stage"] = stage.astype(np.float32)
         r["Kc"] = np.broadcast_to(np.asarray(kc[-1] if np.ndim(kc) == 3 else kc, np.float32),
                                   stage.shape).astype(np.float32)
-        status = bal.classify(r["f_end"], crop["p"], self.cfg.severe_f, valid)
+        active = gr.active_mask(stage, self.cfg.active_stages or gr.ACTIVE_STAGES)
+        status = bal.classify(r["f_end"], crop["p"], self.cfg.severe_f, valid, active)
         bands = {b: np.where(valid, r[b], np.nan).astype(np.float32) for b in BALANCE_BANDS}
         fb = ds["p_fallback"].values[i0:i1]
         pv = ds["p_provisional"].values[i0:i1] if "p_provisional" in ds else np.zeros(0)
@@ -704,7 +706,9 @@ class Runner:
             ds[k] = (("time", "y", "x"), np.where(valid, v, np.nan))
         r = res[p.label]
         ds["f_end"] = (("y", "x"), np.where(valid, r["f_end"], np.nan))
-        ds["status"] = (("y", "x"), bal.classify(r["f_end"], crop["p"], self.cfg.severe_f, valid))
+        active = gr.active_mask(stage, self.cfg.active_stages or gr.ACTIVE_STAGES)
+        ds["status"] = (("y", "x"), bal.classify(r["f_end"], crop["p"], self.cfg.severe_f, valid,
+                                                 active))
         ds.attrs.update({"period": p.label, "period_start": str(p.start.date()),
                          "period_end": str((p.end - pd.Timedelta(days=1)).date()),
                          "p": crop["p"], "severe_f": self.cfg.severe_f})

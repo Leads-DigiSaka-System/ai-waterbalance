@@ -15,6 +15,10 @@ f = (S − WP) / (FC − WP)          (share of the root zone's available water 
 | moderate deficit | 2 | 0.25 ≤ f < 1 − p |
 | adequate | 3 | 1 − p ≤ f ≤ 1 |
 | surplus | 4 | f > 1 (wetter than field capacity: draining / waterlogged) |
+| dry soil (no active crop) | 5 | f < 1 − p where no crop is growing (growth stage no rice / pre-planting / harvested): soil too dry to plant, a delayed-planting signal |
+| moist soil (no active crop) | 6 | 1 − p ≤ f ≤ 1 where no crop is growing |
+
+Classes 5 and 6 need `growth_stage_dir`. Without stage maps, every cropland cell gets classes 1–4.
 
 p is the crop's depletion fraction (FAO-56): stress starts at f < 0.8 for rice, < 0.45 for maize.
 
@@ -150,15 +154,19 @@ For each period, the newest folder dated on or before the period's last day is u
 mosaic is read when there is one, otherwise every province map. The 30 m stages are resampled to the
 1 ha cells by the most common stage.
 
-| Stage | Meaning | Kc (`use_stage_kc`) |
-|---|---|---|
-| 1 | pre-planting / transplanting | 1.05 |
-| 2 | vegetative | 1.10 |
-| 3 | reproductive | 1.20 |
-| 4 | ripening / maturity | 0.90 |
-| 5 | harvested / post-harvest | 0.50 (bare soil) |
-| 0 | no rice cycle detected | crop preset |
-| −1 | no stage map covers the cell | crop preset |
+| Stage | Meaning | Kc (`use_stage_kc`) | Status classes |
+|---|---|---|---|
+| 0 | no rice cycle detected | 0.50 (bare soil) | 5 dry soil / 6 moist soil / 4 surplus |
+| 1 | pre-planting / transplanting | 0.50 (bare soil) | 5 / 6 / 4 |
+| 2 | vegetative | 1.10 | 1–4 (crop stress) |
+| 3 | reproductive | 1.20 | 1–4 |
+| 4 | ripening / maturity | 0.90 | 1–4 |
+| 5 | harvested / post-harvest | 0.50 (bare soil) | 5 / 6 / 4 |
+| −1 | no stage map covers the cell | crop preset | 1–4 |
+
+A dry field with no crop growing is not crop stress. It means the soil is too dry to plant, which is
+the delayed-planting signal. `active_stages` (default 2, 3, 4) sets which stages count as a crop in
+the field.
 
 The Kc values follow FAO-56 Table 12 for rice and can be changed with `stage_kc`, e.g.
 `{3: 1.25}`. Spin-up days use the crop preset. Each period uses the stage maps of its own run folder.
@@ -247,7 +255,7 @@ r.run(["20261022"])
 | `crop_fraction_min` | 0.5 | Cropland share for a 1 ha cell to count as cropland |
 | `irrigation` | `none` | `observed`: service-area cells irrigated only when satellites show them wet or green; `service_area`: every service-area cell irrigated; `auto`: irrigated everywhere (a scenario). Irrigated = refill to FC whenever f < 1 − p |
 | `irrigated_path`, `irrigated_layer` | — | NIA irrigation service areas: a vector file, a folder of them (searched recursively) or a list; layer name (default: first) |
-| `growth_stage_dir`, `use_stage_kc`, `stage_kc` | —, true, — | ai-cropgrowth run folders; Kc per stage; overrides |
+| `growth_stage_dir`, `use_stage_kc`, `stage_kc`, `active_stages` | —, true, —, 2 3 4 | ai-cropgrowth run folders; Kc per stage; overrides; stages with a crop growing |
 | `evidence_days`, `evidence_unknown` | 30, `irrigated` | `observed`: satellite look-back window; what cloud-hidden cells count as |
 | `s1_water_db`, `flood_frac_min`, `green_ndvi_min`, `green_lswi_min`, `s2_cloud_min` | −18, 0.3, 0.5, 0.2, 0.6 | `observed` thresholds |
 | `cn_by_hsg` | 67/78/85/89 | Curve numbers for groups A–D (calibrate for bunded paddies) |

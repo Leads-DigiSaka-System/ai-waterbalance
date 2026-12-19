@@ -17,6 +17,9 @@ Per period:  sums of P, I, R, ET, D;  dS = S_end - S_start;  f at the period end
 and the days with f < 1 - p (crop stress). Status class from f at the period end:
 
     4  surplus           f > 1          wetter than field capacity (draining / waterlogged)
+  Cells with NO ACTIVE CROP (growth stage no rice / pre-planting / harvested, see `active`):
+    5  dry soil          f < 1 - p      soil too dry to plant: a delayed-planting signal, not crop stress
+    6  moist soil        1 - p <= f <= 1
     3  adequate          1 - p <= f <= 1
     2  moderate deficit  severe_f <= f < 1 - p
     1  severe deficit    f < severe_f
@@ -26,7 +29,8 @@ from __future__ import annotations
 
 import numpy as np
 
-STATUS = {-1: "no data", 1: "severe deficit", 2: "moderate deficit", 3: "adequate", 4: "surplus"}
+STATUS = {-1: "no data", 1: "severe deficit", 2: "moderate deficit", 3: "adequate", 4: "surplus",
+          5: "dry soil (no active crop)", 6: "moist soil (no active crop)"}
 SURPLUS_EPS = 0.01
 
 
@@ -43,8 +47,9 @@ def availability(s, fc, wp):
     return (s - wp) / np.maximum(fc - wp, 1e-6)
 
 
-def classify(f, p, severe_f=0.25, valid=None):
-    """Status codes (see module doc)."""
+def classify(f, p, severe_f=0.25, valid=None, active=None):
+    """Status codes (see module doc). active: (h, w) bool, False where no crop is growing
+    (those cells get 5 / 6 instead of 1 / 2 / 3; surplus stays 4). None = every cell active."""
     f = np.asarray(f, dtype=np.float64)
     cls = np.full(f.shape, -1, dtype=np.int16)
     ok = np.isfinite(f) if valid is None else (np.isfinite(f) & valid)
@@ -53,6 +58,10 @@ def classify(f, p, severe_f=0.25, valid=None):
     cls[ok & (f >= severe_f) & (f < adequate_from)] = 2
     cls[ok & (f >= adequate_from)] = 3
     cls[ok & (f > 1.0 + SURPLUS_EPS)] = 4
+    if active is not None:
+        idle = ok & ~np.asarray(active, bool) & (cls != 4)
+        cls[idle & (f < adequate_from)] = 5
+        cls[idle & (f >= adequate_from)] = 6
     return cls
 
 
