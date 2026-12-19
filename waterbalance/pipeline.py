@@ -21,9 +21,11 @@ Outputs per period, under <output root>/<AOI>/<period>/ (output_dir, or drive_ro
                                          S_end, TAW, crop_frac, residual (mm unless noted),
                                          service_area (1 inside an NIA service area), irrigated
                                          (1 = got irrigation water in the period), irr_evidence
-                                         (satellite evidence code, irrigated.EVIDENCE)
+                                         (satellite evidence code, irrigated.EVIDENCE),
+                                         growth_stage (ai-cropgrowth stage, -1 none), Kc
   wa_<AOI>_<period>_summary.csv   hectares per status class; cropland in service areas, irrigated
                                   and rainfed
+  wa_<AOI>_<period>_by_stage.csv  cropland hectares per growth stage x status class
   wa_<AOI>_<period>_stats.csv     crop-area-weighted means of every balance term
   wa_<AOI>_<period>_run.json      settings, tiles, failures, provisional-precipitation days
 """
@@ -47,11 +49,12 @@ from . import periods as per
 from . import store
 from .config import DATASETS, RunConfig
 from .grid import Grid, geometry_mask, lonlat_to_crs, res_in_crs
+from . import growth as gr
 from . import irrigated as irr
 from .irrigated import ServiceAreas
 
 BALANCE_BANDS = ["f_end", "f_min", "stress_days", "P", "I", "R", "ET", "D", "dS", "S_end",
-                 "TAW", "crop_frac", "residual", "service_area", "irrigated", "irr_evidence"]
+                 "TAW", "crop_frac", "residual", "service_area", "irrigated", "irr_evidence", "growth_stage", "Kc"]
 EVIDENCE_SETTLE_DAYS = 5          # newer satellite scenes may still arrive: don't cache before
 
 
@@ -79,6 +82,7 @@ class Runner:
         service_areas: optional ServiceAreas already loaded (shared between area runs)."""
         self.cfg = cfg
         self._service_areas = service_areas
+        self._stage_maps = {}
         self.log = log
         self._fetcher = fetcher
         self.gcs_client = gcs_client
@@ -110,6 +114,34 @@ class Runner:
         """(h, w) bool: cells inside an irrigation service area (all False without irrigated_path)."""
         sa = self.service_areas()
         return sa.mask(tgrid) if sa is not None else np.zeros((tgrid.height, tgrid.width), bool)
+
+    def stage_maps(self, period):
+        """Growth-stage maps for a period (newest run folder on or before the period's last day),
+        or None (no growth_stage_dir, or no folder that early)."""
+        if not self.cfg.growth_stage_dir:
+            return None
+        last = (period.end - pd.Timedelta(days=1)).date()
+        hit = gr.folder_for(self.cfg.growth_stage_dir, last)
+        if hit is None:
+            self.log(f"  no growth-stage folder on or before {last}: stages not used")
+            return None
+        if hit[1] not in self._stage_maps:
+            self._stage_maps[hit[1]] = gr.StageMaps(hit[1])
+        return self._stage_maps[hit[1]]
+
+    def stage_and_kc(self, tgrid, period, n_days, i0):
+        """-> (growth stage (h, w) int16, Kc for run_bucket: a number, or (n_days, h, w) whose
+        spin-up days use the crop preset and the period's days the stage's Kc)."""
+        crop = self.cfg.crop_params()
+        maps = self.stage_maps(period)
+        stage = maps.stage(tgrid) if maps is not None else \
+            np.full((tgrid.height, tgrid.width), -1, np.int16)
+        if maps is None or not self.cfg.use_stage_kc:
+            return stage, crop["kc"]
+        kc = np.empty((n_days, tgrid.height, tgrid.width), np.float32)
+        kc[:i0] = crop["kc"]
+        kc[i0:] = gr.kc_map(stage, crop["kc"], self.cfg.stage_kc_table())
+        return stage, kc
 
     def _evidence_path(self, tgrid, start, end_excl):
         k = _h({"s2": DATASETS["s2"], "s1": DATASETS["s1"], "cloud": self.cfg.s2_cloud_min,
@@ -324,8 +356,9 @@ class Runner:
         i1 = i0 + (period.end - period.start).days
         mask, sa, irrigated, code = self.irrigation_masks(
             tgrid, ds["crop_mask"].values == 1, period, ds["P"].shape[0], i0)
+        stage, kc = self.stage_and_kc(tgrid, period, ds["P"].shape[0], i0)
         s_end, res = bal.run_bucket(ds["P"].values, ds["ET0"].values, fc, wp, sat,
-                                    ds["CN"].values, s0, crop["kc"], crop["p"],
+                                    ds["CN"].values, s0, kc, crop["p"],
                                     self.cfg.drainage_tau, self.cfg.irrigation,
                                     periods=[(period.label, i0, i1)], irrigated=mask)
         store.save_state(self._state_path(tgrid, period.end), s_end)
@@ -336,12 +369,16 @@ class Runner:
         r["service_area"] = sa.astype(np.float32)
         r["irrigated"] = irrigated.astype(np.float32)
         r["irr_evidence"] = code.astype(np.float32)
+        r["growth_stage"] = stage.astype(np.float32)
+        r["Kc"] = np.broadcast_to(np.asarray(kc[-1] if np.ndim(kc) == 3 else kc, np.float32),
+                                  stage.shape).astype(np.float32)
         status = bal.classify(r["f_end"], crop["p"], self.cfg.severe_f, valid)
         bands = {b: np.where(valid, r[b], np.nan).astype(np.float32) for b in BALANCE_BANDS}
         fb = ds["p_fallback"].values[i0:i1]
         pv = ds["p_provisional"].values[i0:i1] if "p_provisional" in ds else np.zeros(0)
         return {"status": status, "bands": bands, "valid": valid, "irrigated": irrigated & valid,
                 "service_area": sa & valid, "evidence": np.where(valid, code, -1),
+                "stage": np.where(valid, stage, -1),
                 "p_fallback_days": int(fb.sum()), "p_provisional_days": int(pv.sum()),
                 "spinup": start < period.start}
 
@@ -404,6 +441,8 @@ class Runner:
             irr_ha = {s: 0.0 for s in bal.STATUS if s != -1}
             sa_ha = {s: 0.0 for s in bal.STATUS if s != -1}
             ev_ha = {e: 0.0 for e in irr.EVIDENCE if e != -1}
+            st_ha = {(g, s): 0.0 for g in gr.STAGES for s in bal.STATUS if s != -1}
+            maps = self.stage_maps(p)                        # load once, before the tile threads
             sums, wsum, fb_days, pv_days, n_spin = {b: 0.0 for b in BALANCE_BANDS}, 0.0, 0, 0, 0
             tile_grids = dict(tiles)
 
@@ -426,6 +465,9 @@ class Runner:
                     sa_ha[s] += float((ha * np.nan_to_num(cf))[m & r["service_area"]].sum())
                 for e in ev_ha:
                     ev_ha[e] += float((ha * np.nan_to_num(cf))[r["evidence"] == e].sum())
+                for g, s in st_ha:
+                    st_ha[(g, s)] += float((ha * np.nan_to_num(cf))[
+                        (r["stage"] == g) & (r["status"] == s)].sum())
                 wts = np.where(r["valid"], ha * np.nan_to_num(cf), 0.0)
                 for b in BALANCE_BANDS:
                     sums[b] += float(np.nansum(np.nan_to_num(r["bands"][b]) * wts))
@@ -446,6 +488,10 @@ class Runner:
             tot = summary["hectares"].sum()
             summary["share_pct"] = (100 * summary["hectares"] / tot).round(2) if tot else 0.0
             summary.to_csv(stem + "_summary.csv", index=False)
+            by_stage = pd.DataFrame([{"growth_stage": g, "stage": gr.STAGES[g], "status": s,
+                                      "class": bal.STATUS[s], "cropland_hectares": round(v, 2)}
+                                     for (g, s), v in st_ha.items()])
+            by_stage.to_csv(stem + "_by_stage.csv", index=False)
             stats = pd.DataFrame([{"variable": b, "crop_area_weighted_mean":
                                    (sums[b] / wsum if wsum else np.nan)} for b in BALANCE_BANDS])
             stats.to_csv(stem + "_stats.csv", index=False)
@@ -458,6 +504,8 @@ class Runner:
                     "precip_source": self.cfg.precip_source,
                     "irrigation": self.cfg.irrigation,
                     "irrigated_files": self.service_areas().files if self.service_areas() else [],
+                    "growth_stage_folder": maps.folder if maps is not None else None,
+                    "growth_stage_periods": sorted(maps.periods) if maps is not None else [],
                     "evidence_cropland_hectares": ({irr.EVIDENCE[e]: round(v, 2)
                                                     for e, v in ev_ha.items()}
                                                    if self.cfg.irrigation == "observed" else None),
@@ -465,7 +513,8 @@ class Runner:
                     "precip_provisional_days": pv_days,
                     "provisional": bool(fb_days or pv_days or failed),
                     "outputs": {"status": stem + "_status.tif", "balance": stem + "_balance.tif",
-                                "summary": stem + "_summary.csv", "stats": stem + "_stats.csv"},
+                                "summary": stem + "_summary.csv", "stats": stem + "_stats.csv",
+                                "by_stage": stem + "_by_stage.csv"},
                     "config": {k: v for k, v in vars(self.cfg).items()}}
             with open(stem + "_run.json", "w", encoding="utf-8") as fh:
                 json.dump(info, fh, indent=2, default=str)
@@ -473,7 +522,7 @@ class Runner:
                 self.log(f"  {len(failed)} tile(s) failed — rerun to retry (finished tiles are cached)")
             if self.cfg.output_target in ("gcs", "both"):
                 files = [stem + sfx for sfx in ("_status.tif", "_balance.tif", "_summary.csv",
-                                                "_stats.csv", "_run.json")]
+                                                "_by_stage.csv", "_stats.csv", "_run.json")]
                 info["uris"] = store.upload_files(self.gcs_client or _gcs_client(),
                                                   self.cfg.gcs_bucket, self.cfg.gcs_prefix,
                                                   out_root, files, log=self.log)
@@ -601,6 +650,11 @@ class Runner:
             tot = summ["hectares"].sum()
             summ["share_pct"] = (100 * summ["hectares"] / tot).round(2) if tot else 0.0
             summ.to_csv(stem + "_summary.csv", index=False)
+            bs = [s + "_by_stage.csv" for s in have if os.path.exists(s + "_by_stage.csv")]
+            if bs:
+                pd.concat([pd.read_csv(f) for f in bs]).groupby(
+                    ["growth_stage", "stage", "status", "class"], as_index=False)[
+                    "cropland_hectares"].sum().to_csv(stem + "_by_stage.csv", index=False)
             m = {"period": p.label, "areas": len(have), "missing": missing,
                  "status": stem + "_status.tif", "balance": stem + "_balance.tif",
                  "summary": summ.to_dict("records")}
@@ -635,15 +689,17 @@ class Runner:
         i1 = i0 + (p.end - p.start).days
         mask, sa, irrigated, code = self.irrigation_masks(
             grid, ds["crop_mask"].values == 1, p, ds["P"].shape[0], i0)
+        stage, kc = self.stage_and_kc(grid, p, ds["P"].shape[0], i0)
         _, res = bal.run_bucket(ds["P"].values, ds["ET0"].values, ds["FC"].values,
                                 ds["WP"].values, ds["SAT"].values, ds["CN"].values,
-                                ds["FC"].values, crop["kc"], crop["p"], self.cfg.drainage_tau,
+                                ds["FC"].values, kc, crop["p"], self.cfg.drainage_tau,
                                 self.cfg.irrigation, periods=[(p.label, i0, i1)], trace=True,
                                 irrigated=mask)
         valid = ds["crop_mask"].values == 1
         ds["service_area"] = (("y", "x"), sa.astype(np.uint8))
         ds["irrigated"] = (("y", "x"), irrigated.astype(np.uint8))
         ds["irr_evidence"] = (("y", "x"), code)
+        ds["growth_stage"] = (("y", "x"), stage)
         for k, v in res["_daily"].items():
             ds[k] = (("time", "y", "x"), np.where(valid, v, np.nan))
         r = res[p.label]

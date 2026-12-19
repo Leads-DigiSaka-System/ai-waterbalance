@@ -62,6 +62,7 @@ def run_bucket(P, ET0, FC, WP, SAT, CN, S0, kc, p, tau=0.5, irrigation="none", p
     P, ET0     (t, h, w) mm/day
     FC, WP, SAT, CN, S0  (h, w)
     periods    [(label, i0, i1)]: day indices [i0, i1) to summarise
+    kc         crop coefficient: a number, (h, w), or (t, h, w) to change it day by day
     irrigation 'none' | 'auto' (every cell) | 'service_area' / 'observed' (cells where
                `irrigated` is True)
     irrigated  (h, w) bool, or (t, h, w) to change the irrigated cells day by day; needed for
@@ -82,6 +83,9 @@ def run_bucket(P, ET0, FC, WP, SAT, CN, S0, kc, p, tau=0.5, irrigation="none", p
         irr_cells = np.ones(FC.shape, dtype=bool)
     else:
         irr_cells = None
+    kc = np.asarray(kc, dtype=np.float64)
+    if kc.ndim == 3 and kc.shape[0] != P.shape[0]:
+        raise ValueError("a daily kc needs one layer per day")
     fc = FC.astype(np.float64)
     wp = WP.astype(np.float64)
     sat = np.maximum(SAT.astype(np.float64), fc)
@@ -127,7 +131,8 @@ def run_bucket(P, ET0, FC, WP, SAT, CN, S0, kc, p, tau=0.5, irrigation="none", p
 
         f_now = availability(s, fc, wp)
         ks = np.clip(f_now / stress_f, 0.0, 1.0) if stress_f > 0 else np.ones_like(s)
-        et = np.minimum(ks * kc * e0, np.maximum(s - wp, 0.0))
+        kc_t = kc[t] if kc.ndim == 3 else kc
+        et = np.minimum(ks * kc_t * e0, np.maximum(s - wp, 0.0))
         s = s - et
 
         f = availability(s, fc, wp)

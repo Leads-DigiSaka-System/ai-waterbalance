@@ -42,6 +42,9 @@ Irrigation check (irrigation='observed'), per period, last 30 days:
   Sentinel-2 max NDVI ≥ 0.5 and max LSWI ≥ 0.2 (Cloud Score+ masked) ──> green and moist
   service area AND (flooded OR green and moist) ──> irrigated this period
 
+Rice growth stages (growth.py), from ai-cropgrowth: newest YYYY-MM-DD run folder on or before the
+  period end ── 30 m stage maps ── mode ──> growth_stage per 1 ha cell ──> Kc per stage (optional)
+
 Stage 2 — water balance (balance.py), per pixel per day
   irrigation (inside the service areas, or everywhere, or none) -> SCS-CN runoff -> infiltration (excess over saturation runs off)
   -> drainage above FC -> ETc = Ks·Kc·ET0 -> S, f
@@ -130,6 +133,39 @@ With `service_area` or `observed`, the polygons and thresholds are part of the m
 files (a different name or size), or changing a threshold, starts a new soil state, so the tiles are
 spun up again.
 
+## Rice growth stages (ai-cropgrowth)
+
+Set `growth_stage_dir` to the folder holding ai-cropgrowth's dated run folders:
+
+```
+growth_stage/
+├── 2026-11-16/                          the date the run's satellite data reaches
+│   ├── rice_NUEVA_ECIJA_202610.tiff     int16 growth_stage, 30 m, one per province
+│   ├── mosaic/rice_PHILIPPINES_202610.tiff
+│   └── runs/
+└── 2026-11-30/ ...
+```
+
+For each period, the newest folder dated on or before the period's last day is used. The national
+mosaic is read when there is one, otherwise every province map. The 30 m stages are resampled to the
+1 ha cells by the most common stage.
+
+| Stage | Meaning | Kc (`use_stage_kc`) |
+|---|---|---|
+| 1 | pre-planting / transplanting | 1.05 |
+| 2 | vegetative | 1.10 |
+| 3 | reproductive | 1.20 |
+| 4 | ripening / maturity | 0.90 |
+| 5 | harvested / post-harvest | 0.50 (bare soil) |
+| 0 | no rice cycle detected | crop preset |
+| −1 | no stage map covers the cell | crop preset |
+
+The Kc values follow FAO-56 Table 12 for rice and can be changed with `stage_kc`, e.g.
+`{3: 1.25}`. Spin-up days use the crop preset. Each period uses the stage maps of its own run folder.
+The stage is reported even with `use_stage_kc=False`. `_by_stage.csv` gives cropland hectares per
+stage and status class, for example to see how much rice is in deficit during the reproductive
+stage.
+
 ## Outputs
 
 `output_dir/<AOI>/<period>/`
@@ -137,8 +173,9 @@ spun up again.
 | File | Content |
 |---|---|
 | `wa_<AOI>_<period>_status.tif` | int16 status class (table above) |
-| `wa_<AOI>_<period>_balance.tif` | float32 bands: `f_end`, `f_min`, `stress_days`, `P`, `I`, `R`, `ET`, `D`, `dS`, `S_end`, `TAW`, `crop_frac`, `residual` (mm unless noted), `service_area` (1 inside an NIA service area), `irrigated` (1 = got water this period), `irr_evidence` (code above) |
+| `wa_<AOI>_<period>_balance.tif` | float32 bands: `f_end`, `f_min`, `stress_days`, `P`, `I`, `R`, `ET`, `D`, `dS`, `S_end`, `TAW`, `crop_frac`, `residual` (mm unless noted), `service_area` (1 inside an NIA service area), `irrigated` (1 = got water this period), `irr_evidence` (code above), `growth_stage`, `Kc` (used in the period) |
 | `wa_<AOI>_<period>_summary.csv` | pixels, hectares, cropland hectares (also those in service areas, irrigated and rainfed) and share per class |
+| `wa_<AOI>_<period>_by_stage.csv` | cropland hectares per growth stage × status class |
 | `wa_<AOI>_<period>_stats.csv` | cropland-area-weighted mean of every band |
 | `wa_<AOI>_<period>_run.json` | settings, tiles, failures, `precip_from_era5_days`, `provisional`, cropland hectares per evidence code (`observed`) |
 
@@ -210,6 +247,7 @@ r.run(["20261022"])
 | `crop_fraction_min` | 0.5 | Cropland share for a 1 ha cell to count as cropland |
 | `irrigation` | `none` | `observed`: service-area cells irrigated only when satellites show them wet or green; `service_area`: every service-area cell irrigated; `auto`: irrigated everywhere (a scenario). Irrigated = refill to FC whenever f < 1 − p |
 | `irrigated_path`, `irrigated_layer` | — | NIA irrigation service areas: a vector file, a folder of them (searched recursively) or a list; layer name (default: first) |
+| `growth_stage_dir`, `use_stage_kc`, `stage_kc` | —, true, — | ai-cropgrowth run folders; Kc per stage; overrides |
 | `evidence_days`, `evidence_unknown` | 30, `irrigated` | `observed`: satellite look-back window; what cloud-hidden cells count as |
 | `s1_water_db`, `flood_frac_min`, `green_ndvi_min`, `green_lswi_min`, `s2_cloud_min` | −18, 0.3, 0.5, 0.2, 0.6 | `observed` thresholds |
 | `cn_by_hsg` | 67/78/85/89 | Curve numbers for groups A–D (calibrate for bunded paddies) |
@@ -240,6 +278,8 @@ native units. They cover:
 - NIA service areas: folder loading and reprojection, cell-centre masks, irrigation only inside them,
   and the irrigated / rainfed split of the summary
 - the satellite check: evidence codes, wet / dry / cloud-hidden cells in a full run, the cache
+- growth stages: run-folder choice, mosaic preference, 30 m -> 1 ha mode, stage Kc and the
+  by-stage table (also in mosaics)
 - request splitting and retries
 - grid alignment and pixel areas
 - periods
@@ -247,8 +287,9 @@ native units. They cover:
 
 ## Limitations / next steps
 
-- Kc, Zr and p are season-average constants for each crop. A crop-calendar Kc curve (e.g. from
-  ai-cropgrowth's growth stages) is the natural next step.
+- Zr and p are season-average constants for each crop. Kc follows ai-cropgrowth's stages when
+  `growth_stage_dir` is set; otherwise it is a season average too. The stage maps are monthly, so a
+  cell's stage can be up to a month and a half old by the end of a 14-day period.
 - Flooded paddies need ponded-water storage, and percolation in place of the drainage term.
 - `irrigation='auto'` is a scenario (what full irrigation would add), not observed irrigation.
   `service_area` limits it to the NIA service areas, but still assumes water is delivered whenever

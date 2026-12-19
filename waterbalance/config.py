@@ -142,6 +142,10 @@ class RunConfig:
     irrigated_path: str | list | None = None  # NIA service-area polygons: a vector file, a folder of
                                               # them (.gpkg/.shp/.geojson, recursive) or a list
     irrigated_layer: str | None = None        # layer in each file (default: the first)
+    # ---- rice growth stages (ai-cropgrowth): folder of YYYY-MM-DD run folders of stage maps
+    growth_stage_dir: str | None = None       # the newest folder on or before each period end is used
+    use_stage_kc: bool = True                 # Kc of rice cells follows their stage in the period
+    stage_kc: dict | None = None              # {stage: Kc} overrides (default growth.STAGE_KC)
     # ---- satellite evidence (irrigation='observed'), per period over the last evidence_days
     evidence_days: int = 30                   # look-back window ending at the period end
     s2_cloud_min: float = 0.6                 # Cloud Score+ cs_cdf >= this = clear
@@ -186,6 +190,13 @@ class RunConfig:
                 c[k] = float(v)
         return c
 
+    def stage_kc_table(self):
+        """{stage: Kc} used when growth stages drive the crop coefficient."""
+        from .growth import STAGE_KC
+        t = dict(STAGE_KC)
+        t.update({int(k): float(v) for k, v in (self.stage_kc or {}).items()})
+        return t
+
     def evidence_params(self):
         """Settings of the satellite irrigation check (part of the model when 'observed')."""
         return {k: getattr(self, k) for k in ("evidence_days", "s2_cloud_min", "s1_water_db",
@@ -209,6 +220,8 @@ class RunConfig:
                      irr_areas=(fingerprint(self.irrigated_path, self.irrigated_layer)
                                 if self.irrigation in ("service_area", "observed") else None),
                      evidence=(self.evidence_params() if self.irrigation == "observed" else None),
+                     stage_kc=(self.stage_kc_table() if self.growth_stage_dir and self.use_stage_kc
+                               else None),
                      ds=DATASETS)
         return hashlib.md5(json.dumps(parts, sort_keys=True).encode()).hexdigest()[:10]
 
