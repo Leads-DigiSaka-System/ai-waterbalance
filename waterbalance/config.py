@@ -146,6 +146,8 @@ class RunConfig:
     growth_stage_dir: str | None = None       # the newest folder on or before each period end is used
     use_stage_kc: bool = True                 # Kc of rice cells follows their stage in the period
     stage_kc: dict | None = None              # {stage: Kc} overrides (default growth.STAGE_KC)
+    active_stages: list | None = None         # stages with a crop in the field (default 2, 3, 4);
+                                              # other stages get dry / moist soil classes (5 / 6)
     # ---- satellite evidence (irrigation='observed'), per period over the last evidence_days
     evidence_days: int = 30                   # look-back window ending at the period end
     s2_cloud_min: float = 0.6                 # Cloud Score+ cs_cdf >= this = clear

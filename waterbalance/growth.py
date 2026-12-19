@@ -20,6 +20,10 @@ Stages (ai-cropgrowth):
    2  vegetative                  5  harvested / post-harvest
   -1  not cropland / outside      (here also: no stage map covers the cell)
 
+Cells whose stage has no crop in the field (0, 1, 5) are classed as dry / moist SOIL (status 5 / 6)
+rather than crop stress: a dry field before planting means planting may be delayed, not that a crop
+is suffering. Cells without a stage map (-1) keep the crop classes.
+
 With stage_kc (on by default), the crop coefficient of each rice cell follows its stage during the
 period (FAO-56 Table 12, rice): water use is highest from panicle initiation to flowering and falls
 while the grain ripens. Harvested fields keep only bare-soil evaporation.
@@ -37,9 +41,13 @@ STAGES = {-1: "no stage", 0: "no rice cycle detected", 1: "pre-planting / transp
           2: "vegetative", 3: "reproductive", 4: "ripening / maturity",
           5: "harvested / post-harvest"}
 
-# Kc per stage (FAO-56 Table 12 rice: Kc ini 1.05, mid 1.20, end 0.90-0.60; bare wet soil ~0.5).
-# Stage 0 and cells without a stage keep the crop preset's Kc.
-STAGE_KC = {1: 1.05, 2: 1.10, 3: 1.20, 4: 0.90, 5: 0.50}
+# Kc per stage (FAO-56 Table 12 rice: mid 1.20, end 0.90; bare soil ~0.5). No crop growing (no rice
+# detected, pre-planting, harvested): bare-soil evaporation only. Cells without a map keep the preset.
+STAGE_KC = {0: 0.50, 1: 0.50, 2: 1.10, 3: 1.20, 4: 0.90, 5: 0.50}
+
+# Stages with a crop in the field: water deficit there is crop stress. Elsewhere it is dry soil
+# (status 5 / 6 instead of 1-3).
+ACTIVE_STAGES = (2, 3, 4)
 
 _DATE_RE = re.compile(r"^(\d{4})-(\d{2})-(\d{2})$")
 
@@ -113,8 +121,13 @@ class StageMaps:
         return out
 
 
+def active_mask(stage, active_stages=ACTIVE_STAGES):
+    """(h, w) bool: a crop is growing (stage in active_stages) or the stage is unknown (-1)."""
+    return np.isin(stage, list(active_stages)) | (stage == -1)
+
+
 def kc_map(stage, base_kc, stage_kc=None):
-    """(h, w) Kc: the stage's coefficient for rice stages 1-5, base_kc elsewhere."""
+    """(h, w) Kc: the stage's coefficient for stages 0-5, base_kc where there is no stage (-1)."""
     table = STAGE_KC if stage_kc is None else {int(k): float(v) for k, v in stage_kc.items()}
     kc = np.full(stage.shape, float(base_kc), np.float64)
     for s, v in table.items():
