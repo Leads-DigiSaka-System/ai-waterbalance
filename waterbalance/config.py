@@ -90,6 +90,10 @@ CROPS = {
 # antecedent moisture II). Bunded paddies run off less: calibrate locally.
 CN_CROPLAND = {"A": 67, "B": 78, "C": 85, "D": 89}
 
+# Raise this when a code change alters the maps without any setting changing: areas finished with an
+# older version are then made again instead of being skipped (Runner.run_areas).
+OUTPUT_VERSION = 1
+
 
 @dataclass
 class RunConfig:
@@ -225,6 +229,17 @@ class RunConfig:
                      stage_kc=(self.stage_kc_table() if self.growth_stage_dir and self.use_stage_kc
                                else None),
                      ds=DATASETS)
+        return hashlib.md5(json.dumps(parts, sort_keys=True).encode()).hexdigest()[:10]
+
+    def output_hash(self):
+        """Hash of every setting that changes the maps (recorded in _run.json): a finished area is
+        only skipped on a rerun when it was made with the same ones."""
+        from .growth import ACTIVE_STAGES
+        from .irrigated import fingerprint
+        parts = dict(v=OUTPUT_VERSION, model=self.model_hash(), severe_f=self.severe_f,
+                     active=sorted(self.active_stages or ACTIVE_STAGES),
+                     stages=bool(self.growth_stage_dir),
+                     areas=fingerprint(self.irrigated_path, self.irrigated_layer))
         return hashlib.md5(json.dumps(parts, sort_keys=True).encode()).hexdigest()[:10]
 
     @classmethod

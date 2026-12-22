@@ -10,7 +10,8 @@ state (first run, or settings changed), the tile is spun up over `spinup_days` b
 starting from field capacity.
 
   Runner.run_areas(level, names, periods)   one map per area (province, municipality ...) and
-                                            a mosaic of them per period
+                                            a mosaic of them per period; areas already
+                                            finished are skipped, so a rerun resumes
   Runner.quick_check(bbox, period)          small area, in memory, with the DAILY f series
 
 Outputs per period, under <output root>/<AOI>/<period>/ (output_dir, or drive_root for 'gdrive' /
@@ -32,8 +33,10 @@ Outputs per period, under <output root>/<AOI>/<period>/ (output_dir, or drive_ro
 """
 from __future__ import annotations
 
+import dataclasses
 import datetime as _dt
 import hashlib
+import io
 import json
 import os
 import time
@@ -56,6 +59,8 @@ from .irrigated import ServiceAreas
 
 BALANCE_BANDS = ["f_end", "f_min", "stress_days", "P", "I", "R", "ET", "D", "dS", "S_end",
                  "TAW", "crop_frac", "residual", "service_area", "irrigated", "irr_evidence", "growth_stage", "Kc"]
+OUTPUT_SUFFIXES = ("_status.tif", "_balance.tif", "_summary.csv", "_by_stage.csv", "_stats.csv",
+                   "_run.json")   # _run.json last: it marks the area as finished
 EVIDENCE_SETTLE_DAYS = 5          # newer satellite scenes may still arrive: don't cache before
 
 
@@ -477,6 +482,10 @@ class Runner:
                 fb_days = max(fb_days, r["p_fallback_days"])
                 pv_days = max(pv_days, r["p_provisional_days"])
                 n_spin += int(r["spinup"])
+            # the old _run.json marks a finished area: gone before its files are replaced, and
+            # written again last, so an interrupted run is never taken for a finished one
+            if os.path.exists(stem + "_run.json"):
+                os.remove(stem + "_run.json")
             w_status.close()
             w_bal.close()
 
@@ -517,14 +526,15 @@ class Runner:
                     "outputs": {"status": stem + "_status.tif", "balance": stem + "_balance.tif",
                                 "summary": stem + "_summary.csv", "stats": stem + "_stats.csv",
                                 "by_stage": stem + "_by_stage.csv"},
+                    "output_hash": self.cfg.output_hash(),
                     "config": {k: v for k, v in vars(self.cfg).items()}}
-            with open(stem + "_run.json", "w", encoding="utf-8") as fh:
+            with open(stem + "_run.json.part", "w", encoding="utf-8") as fh:
                 json.dump(info, fh, indent=2, default=str)
+            os.replace(stem + "_run.json.part", stem + "_run.json")
             if failed:
                 self.log(f"  {len(failed)} tile(s) failed — rerun to retry (finished tiles are cached)")
             if self.cfg.output_target in ("gcs", "both"):
-                files = [stem + sfx for sfx in ("_status.tif", "_balance.tif", "_summary.csv",
-                                                "_by_stage.csv", "_stats.csv", "_run.json")]
+                files = [stem + sfx for sfx in OUTPUT_SUFFIXES]
                 info["uris"] = store.upload_files(self.gcs_client or _gcs_client(),
                                                   self.cfg.gcs_bucket, self.cfg.gcs_prefix,
                                                   out_root, files, log=self.log)
@@ -592,39 +602,137 @@ class Runner:
 
     def area_runner(self, name, geom):
         """Runner for one area of the boundary file (shares the fetcher and GCS client)."""
-        import dataclasses
         cfg = dataclasses.replace(self.cfg, bbox=None, aoi_label=name)
         return Runner(cfg, fetcher=self._fetcher, log=self.log, gcs_client=self.gcs_client,
                       aoi=(geom, name), service_areas=self.service_areas())
 
-    def run_areas(self, level, names=None, periods=None, as_of=None, only=None):
+    # ---------------------------------------------------------- finished areas
+    def _stem(self, period):
+        label = self.aoi()[1]
+        return os.path.join(self.cfg.output_root(), label, period.label,
+                            f"wa_{label}_{period.label}")
+
+    def _blob(self, path):
+        """The Cloud Storage object an output file is uploaded to."""
+        rel = os.path.relpath(path, self.cfg.output_root()).replace(os.sep, "/")
+        prefix = (self.cfg.gcs_prefix or "").strip("/")
+        if self.gcs_client is None:
+            self.gcs_client = _gcs_client()
+        return self.gcs_client.bucket(self.cfg.gcs_bucket).blob(f"{prefix}/{rel}" if prefix else rel)
+
+    def _read_output(self, path):
+        """Text of an output file (from Cloud Storage for 'gcs'), or None when it isn't there."""
+        if self.cfg.output_target == "gcs":
+            blob = self._blob(path)
+            return blob.download_as_bytes().decode("utf-8") if blob.exists() else None
+        if not os.path.exists(path):
+            return None
+        with open(path, encoding="utf-8") as fh:
+            return fh.read()
+
+    def finished(self, period):
+        """Is this area's map of the period already made, with the current settings?
+        -> (the run's summary dict as returned by run(), None), or (None, why it has to be made).
+        Maps flagged provisional count as finished: nearly every fresh period is."""
+        stem = self._stem(period)
+        text = self._read_output(stem + "_run.json")
+        if text is None:
+            return None, "not processed yet"
+        try:
+            info = json.loads(text)
+        except ValueError:
+            return None, "incomplete run"
+        if info.get("failed_tiles"):
+            return None, f"{len(info['failed_tiles'])} tile(s) failed"
+        if self.cfg.output_target != "gcs" and \
+                not all(os.path.exists(stem + sfx) for sfx in OUTPUT_SUFFIXES):
+            return None, "output files missing"
+        if self.cfg.output_target in ("gcs", "both") and \
+                not all(self._blob(stem + sfx).exists() for sfx in OUTPUT_SUFFIXES):
+            return None, "not fully uploaded"
+        if _recorded_hash(info) != self.cfg.output_hash():
+            return None, "made with other settings or an older version"
+        used = info.get("growth_stage_folder")
+        maps = self.stage_maps(period)
+        now = os.path.basename(maps.folder) if maps is not None else None
+        if (os.path.basename(used) if used else None) != now:
+            return None, f"growth stages changed ({os.path.basename(used) if used else None} -> {now})"
+        info.pop("config", None)
+        info["outputs"] = {k: stem + os.path.basename(v)[len(os.path.basename(stem)):]
+                           for k, v in info["outputs"].items()}
+        if self.cfg.output_target in ("gcs", "both"):
+            info["uris"] = [f"gs://{self.cfg.gcs_bucket}/{self._blob(stem + sfx).name}"
+                            for sfx in OUTPUT_SUFFIXES]
+        info["summary"] = pd.read_csv(io.StringIO(
+            self._read_output(stem + "_summary.csv"))).to_dict("records")
+        return info, None
+
+    def split_finished(self, periods):
+        """-> ([summary dict of each finished period], [(period, reason) still to make]).
+        Each period starts from the soil state of the one before, so once a period has to be
+        made, every later one is made again too."""
+        done, todo = [], []
+        for p in self.resolve_periods(periods):
+            if todo:
+                info, why = None, "an earlier period is made again"
+            else:
+                try:
+                    info, why = self.finished(p)
+                except Exception as e:                       # noqa: BLE001 - e.g. no read access
+                    info, why = None, f"could not check for a finished map ({e!r})"
+            if info is None:
+                todo.append((p, why))
+            else:
+                done.append(info)
+        return done, todo
+
+    def run_areas(self, level, names=None, periods=None, as_of=None, only=None,
+                  skip_existing=True):
         """One run per area (each with its own maps), then one mosaic per period when there
         are several areas and mosaic_after is on. only: rerun just these area names.
-        -> {'success': [...], 'failed': [...], 'mosaics': [...]}"""
+        skip_existing: areas whose maps are finished (see finished()) are not made again, so a
+        rerun resumes at the first unfinished area; False makes every area again.
+        -> {'success': [...], 'skipped': [...], 'failed': [...], 'mosaics': [...]}"""
         ps = self.resolve_periods(periods, as_of)
         areas = self.select_areas(level, names)
         if only:
             keep = {str(n).strip().upper() for n in only}
             areas = [(n, g) for n, g in areas if n.upper() in keep]
         self.log(f"{level}: {len(areas)} area(s), period(s) {', '.join(p.label for p in ps)}")
-        if self._fetcher is None and areas:
-            self._fetcher = self.fetcher                     # one Earth Engine session for all
-        success, failed = [], []
+        success, skipped, failed = [], [], []
         for k, (name, geom) in enumerate(areas, 1):
             self.log(f"[{k}/{len(areas)}] {name}")
             try:
-                for s in self.area_runner(name, geom).run(ps):
+                r, todo = self.area_runner(name, geom), ps
+                r._stage_maps = self._stage_maps             # opened once for all areas
+                if skip_existing:
+                    done, why = r.split_finished(ps)
+                    skipped += [{"area": name, **s} for s in done]
+                    if done:
+                        self.log(f"  already processed, skipped: "
+                                 f"{', '.join(s['period'] for s in done)}")
+                    for p, reason in why:
+                        self.log(f"  {p.label}: {reason}")
+                    todo = [p for p, _ in why]
+                    if not todo:
+                        continue
+                if self._fetcher is None:                    # one Earth Engine session for all
+                    self._fetcher = self.fetcher
+                r._fetcher = self._fetcher
+                for s in r.run(todo):
                     s.pop("config", None)
                     success.append({"area": name, **s})
             except Exception as e:                           # noqa: BLE001
                 self.log(f"  FAILED {name}: {e!r}")
                 failed.append({"area": name, "error": repr(e)})
+        self.log(f"{len(success)} map(s) made, {len(skipped)} already processed, "
+                 f"{len(failed)} area(s) failed")
         mosaics = []
         if self.cfg.mosaic_after and len(areas) > 1 and self.cfg.output_target != "gcs":
             label = self.cfg.mosaic_label or ("PHILIPPINES" if level == "national"
                                               else "_".join(names or ["MOSAIC"]))
             mosaics = self.mosaic(label, [n for n, _ in areas], ps)
-        return {"success": success, "failed": failed, "mosaics": mosaics}
+        return {"success": success, "skipped": skipped, "failed": failed, "mosaics": mosaics}
 
     def mosaic(self, label, area_names, periods):
         """Merge the areas' maps of each period into <root>/<label>/<period>/ (status + balance
@@ -713,6 +821,21 @@ class Runner:
                          "period_end": str((p.end - pd.Timedelta(days=1)).date()),
                          "p": crop["p"], "severe_f": self.cfg.severe_f})
         return ds
+
+
+def _recorded_hash(info):
+    """output_hash of a finished run, from its _run.json. Runs from before the hash was recorded:
+    worked out from their settings, or None when they predate the dry / moist soil classes."""
+    if "output_hash" in info:
+        return info["output_hash"]
+    old = info.get("config") or {}
+    if "active_stages" not in old:
+        return None
+    known = {f.name for f in dataclasses.fields(RunConfig)}
+    try:
+        return RunConfig(**{k: v for k, v in old.items() if k in known}).output_hash()
+    except (ValueError, TypeError, OSError):
+        return None
 
 
 def _gcs_client():

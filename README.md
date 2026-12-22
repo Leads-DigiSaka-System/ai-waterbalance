@@ -189,6 +189,23 @@ stage.
 
 `residual` = P + I − R − ET − D − ΔS, which is zero by construction. It is kept as a check.
 
+### Rerunning: finished areas are skipped
+
+`run_areas` goes through the areas one by one. An area and period that is already finished is not
+made again, so after an interruption, run the same call again and it continues at the first
+unfinished area. An area is made again when:
+
+- it has no `_run.json` (written last, so its presence marks a finished run) or an output file is missing
+- some of its tiles failed
+- it was made with other settings (crop, Kc, irrigation, thresholds, polygons ...), or before the
+  dry / moist soil classes existed
+- a newer growth-stage folder now applies to the period
+- an earlier period in the same call is made again (the soil state carries over)
+
+Finished areas come back under `skipped`, and the mosaic includes them. Maps flagged `provisional`
+count as finished. Changes to the boundary file are not detected. Use `skip_existing=False`
+(`REPROCESS = True` in the notebook) to make every area again.
+
 ## Periods
 
 | `cadence` | Periods | Label |
@@ -288,6 +305,7 @@ native units. They cover:
 - the satellite check: evidence codes, wet / dry / cloud-hidden cells in a full run, the cache
 - growth stages: run-folder choice, mosaic preference, 30 m -> 1 ha mode, stage Kc and the
   by-stage table (also in mosaics)
+- skipping finished areas: resuming after an interruption, changed settings or growth stages
 - request splitting and retries
 - grid alignment and pixel areas
 - periods
@@ -308,7 +326,7 @@ native units. They cover:
 - GPM IMERG arrives within about a day, but recent days come from its Late run (Earth Engine
   property `status = 'provisional'`). They are counted in `precip_provisional_days`, and the period
   is flagged `provisional`. The Final run replaces them a few months later. Rerun those periods
-  then, and every later one, in order. Provisional tiles are always fetched again, never served
+  then, and every later one, in order, with `skip_existing=False`. Provisional tiles are always fetched again, never served
   from the cache.
 - GPM days are UTC days (08:00–08:00 Philippine time). This doesn't matter for 14-day totals.
 - The GPM `status` property and the 48 half-hourly images per day are assumptions from the
